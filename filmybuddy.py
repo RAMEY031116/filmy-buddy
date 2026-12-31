@@ -6,13 +6,14 @@ import requests
 from datetime import datetime
 import re
 import hashlib
+import html
 import math
 import unicodedata
 
 # --- Configuration ---
 st.set_page_config(page_title="ReelBuds | FilmyBuddy", page_icon="🎬", layout="wide")
 st.title("ReelBuds")
-st.markdown("Discover films from your watched history and manage your personal watchlist.")
+st.caption("Your next great film starts here.")
 
 # --- TMDb API key ---
 tmdb_api_key = st.secrets.get("tmdb_api_key")
@@ -241,7 +242,7 @@ def recommendation_keys(item):
             ("title", "name", "original_title", "original_name") if item.get(field)}
 
 
-def rank_recommendations(frame, nonce=0, count=8):
+def rank_recommendations(frame, nonce=0, count=8, genre_filter="All", language_filter="All", media_filter="All"):
     """Rank across watched seeds, reject all saved titles, and diversify displayed languages."""
     watched = personal_completed(frame)
     known = known_titles(frame)
@@ -261,6 +262,19 @@ def rank_recommendations(frame, nonce=0, count=8):
             keys = recommendation_keys(result)
             if (kind not in ("movie", "tv") or not tmdb_id or not name or
                     not keys or keys & known or result.get("adult")):
+                continue
+            genre = genre_for_tmdb(result)
+            code = result.get("original_language") or ""
+            language = LANGUAGE_NAMES.get(code, code.upper())
+            if genre_filter != "All" and genre != genre_filter:
+                continue
+            if language_filter != "All" and language != language_filter:
+                continue
+            if media_filter == "Movies" and kind != "movie":
+                continue
+            if media_filter == "Series" and kind != "tv":
+                continue
+            if media_filter == "Documentaries" and genre != "Documentary":
                 continue
             key = (kind, tmdb_id)
             if key in seen_this_seed:
@@ -419,6 +433,98 @@ def merged_library(frame):
     return pd.concat([personal, other], ignore_index=True)
 
 
+def tmdb_image_url(path, size="w1280"):
+    """Use only a verified TMDb image-path shape when rendering HTML backgrounds."""
+    if isinstance(path, str) and re.fullmatch(r"/[A-Za-z0-9._-]+\.(?:jpg|jpeg|png|webp)", path, re.I):
+        return f"https://image.tmdb.org/t/p/{size}{path}"
+    return ""
+
+
+def recommendation_title(info):
+    return info["item"].get("title") or info["item"].get("name") or "Untitled"
+
+
+def featured_selection(recommendations, limit=4):
+    """Feature films with backdrops when available; keep the remaining choices separate."""
+    if not recommendations:
+        return [], []
+    with_backdrop = [x for x in recommendations if tmdb_image_url(x["item"].get("backdrop_path"))]
+    without_backdrop = [x for x in recommendations if not tmdb_image_url(x["item"].get("backdrop_path"))]
+    ordered = with_backdrop + without_backdrop
+    return ordered[:limit], ordered[limit:]
+
+
+def hero_markup(info, position, total):
+    """Escaped cinematic spotlight built from TMDb metadata, without UI actions in HTML."""
+    rec = info["item"]
+    title = html.escape(recommendation_title(info))
+    backdrop = tmdb_image_url(rec.get("backdrop_path"))
+    poster = tmdb_image_url(rec.get("poster_path"), "w780")
+    art = backdrop or poster
+    art_class = " spotlight-poster" if art and not backdrop else ""
+    style = f' style="--spotlight-art: url({art})"' if art else ""
+    year = (rec.get("release_date") or rec.get("first_air_date") or "")[:4]
+    code = rec.get("original_language") or ""
+    language = LANGUAGE_NAMES.get(code, code.upper())
+    metadata = [year, language, genre_for_tmdb(rec), "Series" if rec.get("media_type") == "tv" else "Film"]
+    if rec.get("vote_count"):
+        metadata.append(f"★ {float(rec.get('vote_average') or 0):.1f}/10")
+    meta = "".join(f'<span>{html.escape(value)}</span>' for value in metadata if value)
+    overview = str(rec.get("overview") or "")
+    if len(overview) > 350:
+        overview = overview[:347].rsplit(" ", 1)[0] + "…"
+    if not overview:
+        overview = "A new discovery based on your completed films."
+    reasons = ", ".join(str(x) for x in info.get("reasons", [])[:3])
+    reason = f'<p class="spotlight-reason">Because you watched {html.escape(reasons)}</p>' if reasons else ""
+    return (f'<section class="spotlight{art_class}"{style} aria-label="Featured recommendation {position} of {total}">'
+            '<div class="spotlight-copy"><span class="spotlight-eyebrow">NEW TO YOU</span>'
+            f'<h2>{title}</h2><div class="spotlight-meta">{meta}</div>'
+            f'<p class="spotlight-overview">{html.escape(overview)}</p>{reason}'
+            '</div></section>')
+
+
+def shift_featured(delta, total):
+    if total:
+        st.session_state["spotlight_index"] = (st.session_state.get("spotlight_index", 0) + delta) % total
+
+
+def refresh_discovery():
+    load_data.clear()
+    st.session_state["rec_refresh"] = st.session_state.get("rec_refresh", 0) + 1
+    st.session_state["spotlight_index"] = 0
+
+
+def add_from_discovery(info):
+    title = recommendation_title(info)
+    try:
+        if save_suggestion(info):
+            flash_and_refresh(f"Added {title} to your To Watch list.")
+        else:
+            flash_and_refresh(f"{title} is already on a list; no duplicate was added.")
+    except Exception as exc:
+        st.error(f"Could not add {title}: {exc}")
+
+
+def set_status_from_card(row, status):
+    try:
+        change_personal_status(row["movie"], row["year"], status)
+        flash_and_refresh(f"Updated {row['movie']} to {status}.")
+    except Exception as exc:
+        st.error(f"Couldn't update status: {exc}")
+
+
+def pick_from_queue(frame, turn):
+    """Pick an unwatched title from the current filtered personal queue, never the community."""
+    queue = frame[(frame["collection"] == WATCHLIST_LABEL) & (frame["status"] == "Plan to Watch")]
+    if queue.empty:
+        return None
+    # Stable pseudo-random order; subsequent clicks move through distinct choices.
+    order = sorted(queue.to_dict("records"), key=lambda row: hashlib.sha256(
+        f"{row['movie']}|{row['year']}".encode()).hexdigest())
+    return order[turn % len(order)]
+
+
 # --- Dashboard styling: an original cinema-inspired palette ---
 st.markdown("""
 <style>
@@ -444,6 +550,35 @@ h1, h2, h3 {color: #f2f4f7; letter-spacing: -0.025em;}
 [data-baseweb="select"] span, input {color: #edf3f8 !important;}
 [data-testid="stMarkdownContainer"] a {color: #f3cf83;}
 hr {border-color: #2b3747;}
+.spotlight {position: relative; display: flex; align-items: flex-end; min-height: 420px;
+  padding: clamp(24px, 5vw, 58px); border-radius: 20px; overflow: hidden;
+  border: 1px solid #344152; margin: 3px 0 12px;
+  background-color: #202c3b; --spotlight-art: none;
+  background-image: linear-gradient(90deg, rgba(10,15,22,.98) 0%, rgba(10,15,22,.90) 35%,
+    rgba(10,15,22,.42) 65%, rgba(10,15,22,.08) 100%),
+    linear-gradient(0deg, rgba(10,15,22,.88), transparent 55%), var(--spotlight-art);
+  background-size: cover; background-position: center, center, center 36%;}
+.spotlight.spotlight-poster {background-repeat: no-repeat; background-size: cover, cover, auto 100%;
+  background-position: center, center, right 8% center;}
+.spotlight-copy {max-width: 640px; width: 66%; position: relative; z-index: 1;}
+.spotlight-eyebrow {display: inline-block; font-size: .74rem; font-weight: 800;
+  letter-spacing: .14em; color: #f0c477; margin-bottom: .65rem;}
+.spotlight .spotlight-copy h2 {font-size: clamp(2.15rem, 5vw, 4.2rem); line-height: 1.04;
+  color: #fff; margin: 0 0 14px; font-weight: 800; overflow-wrap: anywhere;}
+.spotlight-meta {display: flex; flex-wrap: wrap; gap: 8px 10px; color: #e2eaf2; font-size: .9rem;}
+.spotlight-meta span {padding: 3px 9px; background: #1a2634bb; border-radius: 20px;
+  border: 1px solid #ffffff22;}
+.spotlight .spotlight-overview {font-size: 1.05rem; color: #f4f5f6; max-width: 590px;
+  margin: 16px 0 10px; line-height: 1.55;}
+.spotlight .spotlight-reason {color: #f0c477; font-size: .88rem; font-weight: 600; margin: 0;}
+@media (max-width: 700px) {
+  .spotlight {min-height: 440px; padding: 22px;
+    background-image: linear-gradient(0deg, #0a0f16 5%, #0a0f16ee 37%, #0a0f1633 83%), var(--spotlight-art);
+    background-size: cover; background-position: center, center top;}
+  .spotlight.spotlight-poster {background-size: cover, auto 74%; background-position: center, center top;}
+  .spotlight-copy {width: 100%; max-width: none;}
+  .spotlight .spotlight-overview {font-size: .94rem; line-height: 1.45;}
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -452,23 +587,26 @@ community = df[df["collection"] == COMMUNITY_LABEL].copy()
 if "flash" in st.session_state:
     st.success(st.session_state.pop("flash"))
 
-totals = st.columns(4)
-totals[0].metric("My collection", len(watchlist))
-totals[1].metric("Completed", int((watchlist["status"] == "Completed").sum()))
-totals[2].metric("Watching", int((watchlist["status"] == "Watching").sum()))
-totals[3].metric("To watch", int((watchlist["status"] == "Plan to Watch").sum()))
-if len(watchlist):
-    complete = int((watchlist["status"] == "Completed").sum())
-    st.progress(complete / len(watchlist), text=f"{complete} of {len(watchlist)} titles completed")
-
-# --- Discovery: one-click additions are stored in the existing personal Google Sheet ---
-st.subheader("Discover something new")
-st.caption("Based on films you've completed. Titles already in either of your lists are excluded.")
-refresh = st.button("Refresh recommendations", key="refresh_recommendations", type="primary")
+# --- Discovery takes the lead: cinematic spotlight and more unseen choices ---
+heading, refresh_col = st.columns([3, 1])
+with heading:
+    st.subheader("Discover something new")
+    st.caption("Hand-picked from your completed films. Nothing already on your lists.")
+with refresh_col:
+    st.button("Refresh recommendations", key="refresh_recommendations",
+              on_click=refresh_discovery, use_container_width=True)
+with st.expander("Fine-tune discovery", expanded=False):
+    mood_cols = st.columns(3)
+    with mood_cols[0]:
+        discover_genre = st.selectbox("Discovery genre", ["All"] + GENRES, key="discover_genre")
+    with mood_cols[1]:
+        discover_language = st.selectbox("Discovery language", ["All"] + sorted(set(LANGUAGE_NAMES.values())),
+                                         key="discover_language")
+    with mood_cols[2]:
+        discover_type = st.selectbox("Discovery type", ["All", "Movies", "Series", "Documentaries"],
+                                     key="discover_type")
 if "rec_refresh" not in st.session_state:
     st.session_state["rec_refresh"] = 0
-if refresh:
-    st.session_state["rec_refresh"] += 1
 if load_errors:
     st.warning("Recommendations are paused until both lists can be loaded, to prevent duplicate suggestions.")
 elif not tmdb_api_key:
@@ -477,124 +615,72 @@ elif personal_completed(df).empty:
     st.info("Mark a movie as completed to start receiving personalized recommendations.")
 else:
     with st.spinner("Finding new films from your watched history…"):
-        recommendations, seeds_used = rank_recommendations(df, st.session_state["rec_refresh"])
-    if seeds_used:
-        st.caption("Inspired by: " + " · ".join(seeds_used))
+        recommendations, seeds_used = rank_recommendations(
+            df, st.session_state["rec_refresh"], count=8, genre_filter=discover_genre,
+            language_filter=discover_language, media_filter=discover_type)
     if not recommendations:
-        st.info("No new matching suggestions were returned. Refresh recommendations or try again later.")
+        st.info("No new matching suggestions were returned. Try another genre or language, or refresh recommendations.")
     else:
-        rec_cols = st.columns(4)
-        for index, info in enumerate(recommendations):
-            rec = info["item"]
-            title = rec.get("title") or rec.get("name")
-            year = (rec.get("release_date") or rec.get("first_air_date") or "")[:4]
-            language = LANGUAGE_NAMES.get(rec.get("original_language", ""), rec.get("original_language", "").upper())
-            key = f"{rec['media_type']}_{rec['id']}"
-            with rec_cols[index % 4]:
-                with st.container(border=True):
-                    if rec.get("poster_path"):
-                        st.image(f"https://image.tmdb.org/t/p/w342{rec['poster_path']}", width=160)
-                    st.markdown(f"**{title}**")
-                    st.caption(" · ".join(x for x in [year, language, genre_for_tmdb(rec)] if x))
-                    if rec.get("vote_count"):
-                        st.caption(f"★ {float(rec.get('vote_average') or 0):.1f}/10 · TMDb")
-                    st.caption("Because you watched " + ", ".join(info["reasons"][:2]))
-                    overview = rec.get("overview") or ""
-                    if overview:
-                        st.write(overview[:170] + ("…" if len(overview) > 170 else ""))
-                    if st.button("＋ Add to my list", key=f"recommend_{key}", use_container_width=True):
-                        try:
-                            if save_suggestion(info):
-                                flash_and_refresh(f"Added {title} to your watchlist.")
-                            else:
-                                flash_and_refresh(f"{title} is already on a list; no duplicate was added.")
-                        except Exception as exc:
-                            st.error(f"Could not add {title}: {exc}")
+        featured, more = featured_selection(recommendations)
+        signature = tuple((x["item"].get("media_type"), x["item"].get("id")) for x in featured)
+        if st.session_state.get("spotlight_signature") != signature:
+            st.session_state["spotlight_signature"] = signature
+            st.session_state["spotlight_index"] = 0
+        index = st.session_state.get("spotlight_index", 0) % len(featured)
+        hero = featured[index]
+        hero_key = f"{hero['item']['media_type']}_{hero['item']['id']}"
+        st.markdown(hero_markup(hero, index + 1, len(featured)), unsafe_allow_html=True)
+        previous, counter, next_col, add_col = st.columns([1, 1.2, 1, 2.6])
+        with previous:
+            st.button("← Previous", key="spotlight_prev", disabled=len(featured) <= 1,
+                      on_click=shift_featured, args=(-1, len(featured)), use_container_width=True)
+        with counter:
+            dots = " ".join("●" if i == index else "○" for i in range(len(featured)))
+            st.markdown(f"**{index + 1} / {len(featured)}** &nbsp; {dots}")
+        with next_col:
+            st.button("Next →", key="spotlight_next", disabled=len(featured) <= 1,
+                      on_click=shift_featured, args=(1, len(featured)), use_container_width=True)
+        with add_col:
+            if st.button("＋ Add to To Watch", key=f"spotlight_add_{hero_key}", type="primary",
+                         use_container_width=True):
+                add_from_discovery(hero)
 
-# --- Personal library in one filterable page; community retained as a separate view ---
+        if more:
+            st.subheader("More to discover")
+            rec_cols = st.columns(min(4, len(more)))
+            for index, info in enumerate(more):
+                rec = info["item"]
+                title = recommendation_title(info)
+                year = (rec.get("release_date") or rec.get("first_air_date") or "")[:4]
+                language_code = rec.get("original_language") or ""
+                language = LANGUAGE_NAMES.get(language_code, language_code.upper())
+                key = f"{rec['media_type']}_{rec['id']}"
+                with rec_cols[index % len(rec_cols)]:
+                    with st.container(border=True):
+                        poster = tmdb_image_url(rec.get("poster_path"), "w342")
+                        if poster:
+                            st.image(poster, width=180)
+                        st.markdown(f"**{title}**")
+                        st.caption(" · ".join(x for x in [year, language, genre_for_tmdb(rec)] if x))
+                        if rec.get("vote_count"):
+                            st.caption(f"★ {float(rec.get('vote_average') or 0):.1f}/10 · TMDb")
+                        st.caption("Because you watched " + ", ".join(info["reasons"][:2]))
+                        overview = rec.get("overview") or ""
+                        if overview:
+                            st.write(overview[:130] + ("…" if len(overview) > 130 else ""))
+                        if st.button("＋ Add to To Watch", key=f"recommend_{key}", use_container_width=True):
+                            add_from_discovery(info)
+
+# --- Personal library summary and controls ---
 st.subheader("My film library")
-collections = [WATCHLIST_LABEL, COMMUNITY_LABEL, "All"] if not watchlist.empty else [COMMUNITY_LABEL, WATCHLIST_LABEL, "All"]
-collection_filter = st.selectbox("Collection", collections, key="collection_filter")
-selected = merged_library(df) if collection_filter == "All" else df[df["collection"] == collection_filter]
-
-search = st.text_input("Search titles or people", placeholder="Search your collection…")
-filters = st.columns(4)
-with filters[0]:
-    type_filter = st.selectbox("Type", ["All"] + sorted(t for t in selected["type"].unique() if t))
-with filters[1]:
-    status_filter = st.selectbox("Watch status", ["All"] + [s for s in STATUSES if s in set(selected["status"])] +
-                                 sorted(s for s in selected["status"].unique() if s and s not in STATUSES))
-with filters[2]:
-    genre_filter = st.selectbox("Genre", ["All"] + sorted(g for g in selected["genre"].unique() if g))
-with filters[3]:
-    language_filter = st.selectbox("Language", ["All"] + sorted({lang.strip() for cell in selected["language"]
-                                                                 for lang in cell.split(",") if lang.strip()}))
-
-df_display = selected.copy()
-if type_filter != "All":
-    df_display = df_display[df_display["type"] == type_filter]
-if status_filter != "All":
-    df_display = df_display[df_display["status"] == status_filter]
-if genre_filter != "All":
-    df_display = df_display[df_display["genre"] == genre_filter]
-if language_filter != "All":
-    df_display = df_display[df_display["language"].map(lambda x: language_filter in [s.strip() for s in x.split(",")])]
-if search:
-    df_display = df_display[df_display["movie"].str.contains(search, case=False, na=False, regex=False) |
-                            df_display["user"].str.contains(search, case=False, na=False, regex=False)]
-sort_label = st.selectbox("Sort by", ["Recently updated", "Title A–Z", "Newest release", "Oldest release"])
-if sort_label == "Title A–Z":
-    df_display = df_display.sort_values("movie", key=lambda c: c.str.casefold(), kind="stable")
-elif sort_label in ("Newest release", "Oldest release"):
-    df_display = df_display.sort_values("year", ascending=sort_label == "Oldest release", kind="stable")
-
-if df_display.empty:
-    st.info("No media items match these filters.")
-else:
-    page_size = 12
-    num_pages = (len(df_display) + page_size - 1) // page_size
-    page = st.selectbox("Page", list(range(1, num_pages + 1)),
-                        format_func=lambda p: f"{p} of {num_pages}") if num_pages > 1 else 1
-    first = (page - 1) * page_size
-    page_rows = df_display.iloc[first:first + page_size]
-    st.caption(f"Showing {first + 1}–{first + len(page_rows)} of {len(df_display)} titles")
-    cols = st.columns(4)
-    for i, (row_index, row) in enumerate(page_rows.iterrows()):
-        tmdb_data = get_tmdb_data(row["movie"], row["type"], row["year"], row["language"])
-        poster_url = f"https://image.tmdb.org/t/p/w342{tmdb_data['poster_path']}" if tmdb_data and tmdb_data.get("poster_path") else None
-        key = hashlib.sha256(f"{row['collection']}|{row['movie']}|{row['year']}|{row_index}".encode()).hexdigest()[:16]
-        with cols[i % 4]:
-            with st.container(border=True):
-                if poster_url:
-                    st.image(poster_url, width=160)
-                st.markdown(f"**{row['movie']}**")
-                st.caption(" · ".join(x for x in [row["year"], row["language"], row["genre"]] if x))
-                if tmdb_data and tmdb_data.get("vote_count"):
-                    st.caption(f"★ {float(tmdb_data.get('vote_average') or 0):.1f}/10 · TMDb")
-                st.markdown(f"**{row['status'] or 'Not set'}** · {row['type']}")
-                if row["note"]:
-                    st.write(row["note"])
-                if row["collection"] == WATCHLIST_LABEL:
-                    if row["uk_stream"]:
-                        st.caption(f"UK subscription: {row['uk_stream']}")
-                    if row["uk_free"]:
-                        st.caption(f"UK free: {row['uk_free']}")
-                    if row["uk_rental"]:
-                        st.caption(f"UK rent/buy: {row['uk_rental']}")
-                    if row["availability_source"].startswith("https://"):
-                        st.link_button("Check UK availability", row["availability_source"])
-                    with st.expander("Change watch status"):
-                        current = row["status"] if row["status"] in STATUSES else STATUSES[0]
-                        new_status = st.selectbox("Status", STATUSES, index=STATUSES.index(current),
-                                                  key=f"status_{key}")
-                        if st.button("Save status", key=f"status_save_{key}", disabled=new_status == current):
-                            try:
-                                change_personal_status(row["movie"], row["year"], new_status)
-                                flash_and_refresh(f"Updated {row['movie']} to {new_status}.")
-                            except Exception as exc:
-                                st.error(f"Couldn't update status: {exc}")
-                elif row["user"]:
-                    st.caption(f"Added by {row['user']}")
+totals = st.columns(4)
+totals[0].metric("My collection", len(watchlist))
+totals[1].metric("To watch", int((watchlist["status"] == "Plan to Watch").sum()))
+totals[2].metric("Watching", int((watchlist["status"] == "Watching").sum()))
+totals[3].metric("Completed", int((watchlist["status"] == "Completed").sum()))
+if len(watchlist):
+    complete = int((watchlist["status"] == "Completed").sum())
+    st.progress(complete / len(watchlist), text=f"{complete} of {len(watchlist)} titles completed")
 
 # --- Manual additions are still available, without changing the original community log ---
 with st.expander("Add a title manually", expanded=False):
@@ -634,5 +720,128 @@ with st.expander("Add a title manually", expanded=False):
                         flash_and_refresh(f"Added {movie.strip()} to the community log.")
                 except Exception as exc:
                     st.error(f"Couldn't add that title: {exc}")
+
+collections = [WATCHLIST_LABEL, COMMUNITY_LABEL, "All"] if not watchlist.empty else [COMMUNITY_LABEL, WATCHLIST_LABEL, "All"]
+collection_filter = st.selectbox("Collection", collections, key="collection_filter")
+selected = merged_library(df) if collection_filter == "All" else df[df["collection"] == collection_filter]
+
+# The default view opens the queue, with completed and watching titles one click away.
+status_options = STATUSES + ["All"] + sorted(s for s in selected["status"].unique() if s and s not in STATUSES)
+status_counts = selected["status"].value_counts().to_dict()
+def status_tab_label(value):
+    if value == "All":
+        return f"All ({len(selected)})"
+    return f"{'To Watch' if value == 'Plan to Watch' else value} ({status_counts.get(value, 0)})"
+status_filter = st.radio("Watch status", status_options,
+                         index=0 if collection_filter == WATCHLIST_LABEL else status_options.index("All"),
+                         format_func=status_tab_label, horizontal=True,
+                         key=f"library_status_{collection_filter}")
+
+search = st.text_input("Search titles or people", placeholder="Search your collection…")
+filters = st.columns(3)
+with filters[0]:
+    type_filter = st.selectbox("Type", ["All"] + sorted(t for t in selected["type"].unique() if t))
+with filters[1]:
+    genre_filter = st.selectbox("Genre", ["All"] + sorted(g for g in selected["genre"].unique() if g))
+with filters[2]:
+    language_filter = st.selectbox("Language", ["All"] + sorted({lang.strip() for cell in selected["language"]
+                                                                 for lang in cell.split(",") if lang.strip()}))
+
+df_display = selected.copy()
+if type_filter != "All":
+    df_display = df_display[df_display["type"] == type_filter]
+if status_filter != "All":
+    df_display = df_display[df_display["status"] == status_filter]
+if genre_filter != "All":
+    df_display = df_display[df_display["genre"] == genre_filter]
+if language_filter != "All":
+    df_display = df_display[df_display["language"].map(lambda x: language_filter in [s.strip() for s in x.split(",")])]
+if search:
+    df_display = df_display[df_display["movie"].str.contains(search, case=False, na=False, regex=False) |
+                            df_display["user"].str.contains(search, case=False, na=False, regex=False)]
+sort_label = st.selectbox("Sort by", ["Recently updated", "Title A–Z", "Newest release", "Oldest release"])
+if sort_label == "Title A–Z":
+    df_display = df_display.sort_values("movie", key=lambda c: c.str.casefold(), kind="stable")
+elif sort_label in ("Newest release", "Oldest release"):
+    df_display = df_display.sort_values("year", ascending=sort_label == "Oldest release", kind="stable")
+
+# This is explicitly a choice from the saved queue, not a new discovery.
+if status_filter == "Plan to Watch" and collection_filter != COMMUNITY_LABEL and not df_display.empty:
+    if st.button("🎲 Pick a film for tonight", key="tonight_pick", type="primary"):
+        st.session_state["tonight_turn"] = st.session_state.get("tonight_turn", -1) + 1
+    if "tonight_turn" in st.session_state:
+        tonight = pick_from_queue(df_display, st.session_state["tonight_turn"])
+        if tonight:
+            with st.container(border=True):
+                st.caption("TONIGHT'S PICK · FROM YOUR TO WATCH LIST")
+                pic, details = st.columns([1, 3])
+                movie_details = get_tmdb_data(tonight["movie"], tonight["type"], tonight["year"], tonight["language"])
+                with pic:
+                    poster = tmdb_image_url(movie_details.get("poster_path"), "w342") if movie_details else ""
+                    if poster:
+                        st.image(poster, width=150)
+                with details:
+                    st.subheader(tonight["movie"])
+                    st.caption(" · ".join(x for x in [tonight["year"], tonight["language"], tonight["genre"]] if x))
+                    if tonight["note"]:
+                        st.write(tonight["note"])
+                    if tonight["availability_source"].startswith("https://"):
+                        st.link_button("Check UK availability", tonight["availability_source"])
+                    if st.button("Start watching this", key="tonight_start"):
+                        set_status_from_card(tonight, "Watching")
+
+if df_display.empty:
+    st.info("No media items match these filters.")
+else:
+    page_size = 12
+    num_pages = (len(df_display) + page_size - 1) // page_size
+    page = st.selectbox("Page", list(range(1, num_pages + 1)),
+                        format_func=lambda p: f"{p} of {num_pages}") if num_pages > 1 else 1
+    first = (page - 1) * page_size
+    page_rows = df_display.iloc[first:first + page_size]
+    st.caption(f"Showing {first + 1}–{first + len(page_rows)} of {len(df_display)} titles")
+    cols = st.columns(4)
+    for i, (row_index, row) in enumerate(page_rows.iterrows()):
+        tmdb_data = get_tmdb_data(row["movie"], row["type"], row["year"], row["language"])
+        poster_url = f"https://image.tmdb.org/t/p/w342{tmdb_data['poster_path']}" if tmdb_data and tmdb_data.get("poster_path") else None
+        key = hashlib.sha256(f"{row['collection']}|{row['movie']}|{row['year']}|{row_index}".encode()).hexdigest()[:16]
+        with cols[i % 4]:
+            with st.container(border=True):
+                if poster_url:
+                    st.image(poster_url, width=160)
+                st.markdown(f"**{row['movie']}**")
+                st.caption(" · ".join(x for x in [row["year"], row["language"], row["genre"]] if x))
+                if tmdb_data and tmdb_data.get("vote_count"):
+                    st.caption(f"★ {float(tmdb_data.get('vote_average') or 0):.1f}/10 · TMDb")
+                st.markdown(f"**{row['status'] or 'Not set'}** · {row['type']}")
+                if row["note"]:
+                    st.write(row["note"])
+                if row["collection"] == WATCHLIST_LABEL:
+                    if row["status"] != "Completed":
+                        if st.button("✓ Mark completed", key=f"complete_{key}", use_container_width=True):
+                            set_status_from_card(row, "Completed")
+                    if row["status"] == "Plan to Watch":
+                        if st.button("Start watching", key=f"watching_{key}", use_container_width=True):
+                            set_status_from_card(row, "Watching")
+                    if row["uk_stream"]:
+                        st.caption(f"UK subscription: {row['uk_stream']}")
+                    if row["uk_free"]:
+                        st.caption(f"UK free: {row['uk_free']}")
+                    if row["uk_rental"]:
+                        st.caption(f"UK rent/buy: {row['uk_rental']}")
+                    if row["availability_source"].startswith("https://"):
+                        st.link_button("Check UK availability", row["availability_source"])
+                    with st.expander("Change watch status"):
+                        current = row["status"] if row["status"] in STATUSES else STATUSES[0]
+                        new_status = st.selectbox("Status", STATUSES, index=STATUSES.index(current),
+                                                  key=f"status_{key}")
+                        if st.button("Save status", key=f"status_save_{key}", disabled=new_status == current):
+                            try:
+                                change_personal_status(row["movie"], row["year"], new_status)
+                                flash_and_refresh(f"Updated {row['movie']} to {new_status}.")
+                            except Exception as exc:
+                                st.error(f"Couldn't update status: {exc}")
+                elif row["user"]:
+                    st.caption(f"Added by {row['user']}")
 
 st.caption("ReelBuds · Discover, track and enjoy world cinema. UK availability links are snapshots, not live listings.")
