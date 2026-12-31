@@ -4,6 +4,7 @@ import gspread
 import pandas as pd
 import requests
 from datetime import datetime
+from pathlib import Path
 import re
 import hashlib
 import html
@@ -12,12 +13,21 @@ import unicodedata
 
 # --- Configuration ---
 st.set_page_config(page_title="ReelBuds | FilmyBuddy", page_icon="🎬", layout="wide")
-st.title("ReelBuds")
-st.caption("Your next great film starts here.")
+FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
+custom_component = None
+if (FRONTEND_DIR / "index.html").is_file() and getattr(st, "query_params", {}).get("basic") != "1":
+    try:
+        import streamlit.components.v1 as components
+        custom_component = components.declare_component("reelbuds_app", path=str(FRONTEND_DIR))
+    except (ImportError, RuntimeError):
+        custom_component = None
+if custom_component is None:
+    st.title("ReelBuds")
+    st.caption("Your next great film starts here.")
 
 # --- TMDb API key ---
 tmdb_api_key = st.secrets.get("tmdb_api_key")
-if not tmdb_api_key:
+if not tmdb_api_key and custom_component is None:
     st.warning("TMDb API key not found. TMDb features will not work.")
 
 # --- Google Sheets: retain Sheet1 as the community log, read the curated tab too ---
@@ -109,13 +119,14 @@ def read_data():
 def load_data():
     return read_data()
 
-if st.button("Refresh movie lists", key="refresh_movie_lists"):
+if custom_component is None and st.button("Refresh movie lists", key="refresh_movie_lists"):
     load_data.clear()
     st.session_state["rec_refresh"] = st.session_state.get("rec_refresh", 0) + 1
 
 df, load_errors = load_data()
-for error in load_errors:
-    st.warning(error)
+if custom_component is None:
+    for error in load_errors:
+        st.warning(error)
 
 # --- Helper: TMDb Search with Strict Year & Language ---
 @st.cache_data(ttl=86400)
@@ -523,6 +534,161 @@ def pick_from_queue(frame, turn):
     order = sorted(queue.to_dict("records"), key=lambda row: hashlib.sha256(
         f"{row['movie']}|{row['year']}".encode()).hexdigest())
     return order[turn % len(order)]
+
+
+def ui_records(frame):
+    """Public display data plus stable IDs for the component; do not send service secrets."""
+    records = []
+    used = set()
+    for row in frame.to_dict("records"):
+        base = hashlib.sha256(f"{row['collection']}|{row['movie']}|{row['year']}|{row['user']}".encode()).hexdigest()[:20]
+        key = base
+        suffix = 1
+        while key in used:
+            suffix += 1
+            key = f"{base}_{suffix}"
+        used.add(key)
+        records.append(dict(row, id=key))
+    return records
+
+
+def ui_recommendations(items):
+    result = []
+    for info in items:
+        rec = info["item"]
+        code = rec.get("original_language") or ""
+        result.append({"id": f"{rec['media_type']}_{rec['id']}", "title": recommendation_title(info),
+                       "year": (rec.get("release_date") or rec.get("first_air_date") or "")[:4],
+                       "language": LANGUAGE_NAMES.get(code, code.upper()), "genre": genre_for_tmdb(rec),
+                       "type": "Series" if rec["media_type"] == "tv" else "Movie",
+                       "rating": round(float(rec.get("vote_average") or 0), 1) if rec.get("vote_count") else None,
+                       "poster": tmdb_image_url(rec.get("poster_path"), "w342"),
+                       "backdrop": tmdb_image_url(rec.get("backdrop_path")),
+                       "overview": str(rec.get("overview") or ""), "reasons": info["reasons"][:3]})
+    return result
+
+
+def process_ui_event(event, rows, recommendations, state):
+    """Validate component actions on the server. A repeated component value is never written twice."""
+    if not isinstance(event, dict) or not isinstance(event.get("nonce"), str):
+        return False
+    nonce = event["nonce"]
+    if not nonce or len(nonce) > 100 or nonce == state.get("custom_ack") or nonce in state.get("custom_seen_nonces", []):
+        return False
+    state["custom_seen_nonces"] = (state.get("custom_seen_nonces", []) + [nonce])[-60:]
+    state["custom_ack"] = nonce
+    state["custom_message"] = ""
+    state["custom_error"] = False
+    action = event.get("action")
+    lookup = {row["id"]: row for row in rows}
+    try:
+        if action == "refresh":
+            load_data.clear()
+            state["rec_refresh"] = state.get("rec_refresh", 0) + 1
+            state["custom_message"] = "Recommendations refreshed."
+        elif action == "discover_filter":
+            genre, language, kind = event.get("genre"), event.get("language"), event.get("kind")
+            if genre not in ["All"] + GENRES or language not in ["All"] + list(LANGUAGE_NAMES.values()) or kind not in ["All", "Movies", "Series", "Documentaries"]:
+                raise ValueError("Invalid discovery filters.")
+            state["custom_filters"] = {"genre": genre, "language": language, "kind": kind}
+        elif action == "add":
+            rec_lookup = {f"{x['item']['media_type']}_{x['item']['id']}": x for x in recommendations}
+            info = rec_lookup.get(event.get("id"))
+            if not info:
+                raise ValueError("This recommendation changed. Refresh and try again.")
+            if save_suggestion(info):
+                state["custom_message"] = f"Added {recommendation_title(info)} to To Watch."
+            else:
+                state["custom_message"] = "Already on your list — no duplicate was added."
+            load_data.clear()
+        elif action == "status":
+            row = lookup.get(event.get("id"))
+            status = event.get("status")
+            if not row or row["collection"] != WATCHLIST_LABEL or status not in STATUSES:
+                raise ValueError("Invalid personal watchlist entry or status.")
+            change_personal_status(row["movie"], row["year"], status)
+            load_data.clear()
+            state["custom_message"] = f"{row['movie']} updated to {stored_status(status)}."
+        elif action == "enrich":
+            ids = event.get("ids")
+            if not isinstance(ids, list) or len(ids) > 10 or any(not isinstance(x, str) for x in ids):
+                raise ValueError("Invalid artwork request.")
+            metadata = dict(state.get("custom_metadata", {}))
+            if len(metadata) > 900:
+                metadata = {}
+            for key in ids:
+                row = lookup.get(key)
+                if row is None or key in metadata:
+                    continue
+                match = get_tmdb_data(row["movie"], row["type"], row["year"], row["language"])
+                metadata[key] = {"poster": tmdb_image_url(match.get("poster_path"), "w342") if match else "",
+                                 "rating": round(float(match.get("vote_average") or 0), 1) if match and match.get("vote_count") else None}
+            state["custom_metadata"] = metadata
+        elif action == "manual_add":
+            fields = event.get("fields")
+            if not isinstance(fields, dict):
+                raise ValueError("Invalid title form.")
+            movie = str(fields.get("movie") or "").strip()[:200]
+            person = str(fields.get("user") or PERSONAL_NAME).strip()[:80]
+            year = str(fields.get("year") or "").strip()
+            status, genre, kind = fields.get("status"), fields.get("genre"), fields.get("type")
+            if not movie or not person or (year and not re.fullmatch(r"\d{4}", year)) or status not in STATUSES or genre not in GENRES or kind not in ["Movie", "Show", "Documentary", "Anime", "Other"]:
+                raise ValueError("Enter a title, a valid year (or leave it blank), type, genre and status.")
+            item = dict(user=person, movie=movie, type=kind, status=status, year=int(year) if year else "",
+                        language=str(fields.get("language") or "").strip()[:100],
+                        note=str(fields.get("note") or "").strip()[:2000], timestamp=sheet_timestamp(), genre=genre)
+            if fields.get("collection") == WATCHLIST_LABEL:
+                if not append_personal(item):
+                    raise ValueError("That title is already on a list; change its status instead.")
+            elif fields.get("collection") == COMMUNITY_LABEL:
+                sheet.append_row([item[k] for k in BASE_COLUMNS], value_input_option="RAW")
+            else:
+                raise ValueError("Choose a valid collection.")
+            load_data.clear()
+            state["custom_message"] = f"Added {movie}."
+        else:
+            raise ValueError("Unknown action.")
+    except Exception as exc:
+        state["custom_error"] = True
+        state["custom_message"] = str(exc)[:250]
+    return True
+
+
+def render_custom_frontend():
+    state = st.session_state
+    filters = state.get("custom_filters", {"genre": "All", "language": "All", "kind": "All"})
+    records = ui_records(df)
+    suggestions = []
+    problem = ""
+    if load_errors:
+        problem = "Could not load both lists. Recommendations are paused to prevent duplicates."
+    elif not tmdb_api_key:
+        problem = "Connect the existing TMDb API key to enable new recommendations."
+    elif personal_completed(df).empty:
+        problem = "Mark a title completed to receive recommendations."
+    else:
+        suggestions, _ = rank_recommendations(df, state.get("rec_refresh", 0), count=10,
+                                              genre_filter=filters["genre"], language_filter=filters["language"],
+                                              media_filter=filters["kind"])
+        if not suggestions:
+            problem = "No new titles match these filters. Try another genre or refresh."
+    hero, more = featured_selection(suggestions)
+    payload = {"records": records, "featured": ui_recommendations(hero), "more": ui_recommendations(more),
+               "metadata": state.get("custom_metadata", {}), "genres": GENRES,
+               "languages": sorted(set(LANGUAGE_NAMES.values())), "filters": filters,
+               "problem": problem, "load_errors": load_errors, "api_enabled": bool(tmdb_api_key),
+               "ack": state.get("custom_ack", ""), "message": state.get("custom_message", ""),
+               "error": state.get("custom_error", False), "refresh": state.get("rec_refresh", 0)}
+    # The iframe is the entire application, not another stack of Streamlit controls.
+    st.markdown("<style>.block-container,[data-testid='stMainBlockContainer']{padding:0!important;max-width:none!important;} [data-testid='stHeader']{display:none;} [data-testid='stAppViewContainer']{background:#10141b;} iframe{display:block;border:0!important;} [data-testid='stVerticalBlock']{gap:0!important;}</style>", unsafe_allow_html=True)
+    event = custom_component(payload=payload, key="reelbuds_frontend", default=None)
+    if process_ui_event(event, records, suggestions, state):
+        st.rerun()
+
+
+if custom_component is not None:
+    render_custom_frontend()
+    st.stop()
 
 
 # --- Dashboard styling: an original cinema-inspired palette ---
