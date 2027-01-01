@@ -119,8 +119,22 @@ def read_data():
 def load_data():
     return read_data()
 
+@st.cache_data(ttl=30)
+def archived_title_keys():
+    """Keep reversible, lower-priority titles out of discovery without displaying them in the library."""
+    try:
+        rows = spreadsheet.worksheet("Archived Recommendations").get_all_records()
+        return {title_key(row.get("movie")) for row in rows if row.get("movie")}
+    except gspread.WorksheetNotFound:
+        return set()
+    except Exception:
+        # Do not break the existing watchlist if the optional archive is unavailable.
+        return set()
+
+
 if custom_component is None and st.button("Refresh movie lists", key="refresh_movie_lists"):
     load_data.clear()
+    archived_title_keys.clear()
     st.session_state["rec_refresh"] = st.session_state.get("rec_refresh", 0) + 1
 
 df, load_errors = load_data()
@@ -256,7 +270,7 @@ def recommendation_keys(item):
 def rank_recommendations(frame, nonce=0, count=8, genre_filter="All", language_filter="All", media_filter="All"):
     """Rank across watched seeds, reject all saved titles, and diversify displayed languages."""
     watched = personal_completed(frame)
-    known = known_titles(frame)
+    known = known_titles(frame) | archived_title_keys()
     seeds = choose_seeds(watched, nonce)
     candidates = {}
     for seed in seeds:
@@ -502,6 +516,7 @@ def shift_featured(delta, total):
 
 def refresh_discovery():
     load_data.clear()
+    archived_title_keys.clear()
     st.session_state["rec_refresh"] = st.session_state.get("rec_refresh", 0) + 1
     st.session_state["spotlight_index"] = 0
 
@@ -584,6 +599,7 @@ def process_ui_event(event, rows, recommendations, state):
     try:
         if action == "refresh":
             load_data.clear()
+            archived_title_keys.clear()
             state["rec_refresh"] = state.get("rec_refresh", 0) + 1
             state["custom_message"] = "Recommendations refreshed."
         elif action == "discover_filter":
