@@ -41,7 +41,7 @@ STREAM_COLUMNS = {
     "uk_free": "UK free / ads",
     "uk_rental": "UK rent or buy",
 }
-DISPLAY_COLUMNS = BASE_COLUMNS + list(STREAM_COLUMNS) + ["availability_source", "genre", "collection"]
+DISPLAY_COLUMNS = BASE_COLUMNS + list(STREAM_COLUMNS) + ["availability_source", "genre", "recommended_by", "collection"]
 GENRES = ["Action", "Adventure & Survival", "Animation", "Arthouse & Experimental",
           "Comedy & Satire", "Crime & Thriller", "Documentary", "Drama", "Fantasy & Folklore",
           "Historical & War", "Horror", "Mystery & Detective", "Romance", "Sci-Fi", "Western"]
@@ -91,6 +91,7 @@ def normalize_records(records, collection):
              if key.casefold().startswith("availability source")), ""
         )
         item["genre"] = next((value for key, value in row.items() if key.casefold() == "genre"), "")
+        item["recommended_by"] = next((value for key, value in row.items() if key.casefold() == "recommended by"), "")
         item["collection"] = collection
         normalized.append(item)
     return pd.DataFrame(normalized, columns=DISPLAY_COLUMNS)
@@ -383,12 +384,97 @@ def stored_status(status):
     return "To Watch" if status == "Plan to Watch" else status
 
 
-def append_personal(item, aliases=()):
+def merge_names(*values):
+    names = {}
+    for value in values:
+        for name in re.split(r"[,;|]", str(value or "")):
+            name = name.strip()
+            if name:
+                names.setdefault(name.casefold(), name)
+    return ", ".join(names.values())
+
+
+def same_title(a, b):
+    return (title_key(a.get("movie")) == title_key(b.get("movie"))
+            and bool(title_key(a.get("movie")))
+            and (not a.get("year") or not b.get("year") or str(a["year"]) == str(b["year"])))
+
+
+def friend_names(row):
+    user = row.get("user", "") if row.get("collection") == COMMUNITY_LABEL else ""
+    if user.casefold() == PERSONAL_NAME.casefold():
+        user = ""
+    return merge_names(row.get("recommended_by"), user)
+
+
+def record_friend_recommendation(item):
+    """Merge a friend's name into a canonical existing row; never change personal status."""
+    for tab in (WATCHLIST_TAB, COMMUNITY_TAB):
+        ws = spreadsheet.worksheet(tab)
+        values = ws.get_all_values()
+        headers = [v.strip().casefold() for v in values[0]]
+        if "recommended by" not in headers:
+            raise RuntimeError("The recommendation column has not been set up yet.")
+        matches = []
+        for i, cells in enumerate(values[1:], 2):
+            row = dict(zip(headers, cells))
+            if same_title(row, item):
+                matches.append((i, row))
+        if len(matches) > 1:
+            exact = [(i, row) for i, row in matches if str(item.get("year")) == row.get("year")]
+            if len(exact) != 1:
+                raise ValueError("Multiple releases match this title. Enter the exact release year.")
+            matches = exact
+        if matches:
+            i, row = matches[0]
+            original = row.get("user", "") if tab == COMMUNITY_TAB else ""
+            names = merge_names(row.get("recommended by"), original, item["user"])
+            ws.update_cell(i, headers.index("recommended by") + 1, names)
+            return False
+    ws = spreadsheet.worksheet(COMMUNITY_TAB)
+    fields = dict(item, **{"recommended by": item["user"]})
+    ws.append_row([fields.get(h.strip().casefold(), "") for h in ws.row_values(1)], value_input_option="RAW")
+    return True
+
+
+@st.cache_data(ttl=21600)
+def watch_availability(tmdb_id, kind):
+    if not tmdb_api_key or kind not in ("movie", "tv") or not tmdb_id:
+        return {"error": "Streaming lookup is unavailable."}
+    base = f"https://api.themoviedb.org/3/{kind}/{tmdb_id}"
+    try:
+        response = requests.get(base + "/watch/providers", params={"api_key": tmdb_api_key}, timeout=8)
+        response.raise_for_status()
+        data = response.json().get("results", {})
+    except (requests.RequestException, ValueError):
+        return {"error": "Could not load current streaming data. Try again."}
+    regions = {}
+    for code, details in data.items():
+        groups = {}
+        for key in ("flatrate", "free", "ads", "rent", "buy"):
+            names = list(dict.fromkeys(p.get("provider_name", "") for p in details.get(key, []) if p.get("provider_name")))
+            if names:
+                groups[key] = names
+        if groups:
+            regions[code] = dict(groups, link=details.get("link", ""))
+    countries = []
+    try:
+        response = requests.get(base, params={"api_key": tmdb_api_key}, timeout=8)
+        response.raise_for_status()
+        countries = [c.get("name") for c in response.json().get("production_countries", []) if c.get("name")]
+    except (requests.RequestException, ValueError):
+        pass
+    return {"regions": regions, "countries": countries}
+
+
+def append_personal(item, aliases=(), allow_community=False):
     """Read both tabs directly before saving; don't append if the title already exists."""
     fresh, errors = read_data()
     if errors:
         raise RuntimeError("Couldn't check both lists for duplicates. Refresh and try again.")
     keys = {title_key(item["movie"])} | {title_key(alias) for alias in aliases if alias}
+    if allow_community:
+        fresh = fresh[fresh["collection"] == WATCHLIST_LABEL]
     if known_titles(fresh) & keys:
         return False
     ws = spreadsheet.worksheet(WATCHLIST_TAB)
@@ -413,7 +499,7 @@ def save_suggestion(info):
             "status": "Plan to Watch", "year": int(year) if year.isdigit() else "",
             "language": LANGUAGE_NAMES.get(code, code.upper()),
             "note": "Recommended from watched history: " + ", ".join(info["reasons"][:3]),
-            "timestamp": sheet_timestamp(), "genre": genre}
+            "timestamp": sheet_timestamp(), "genre": genre, "recommended by": "ReelBuds · TMDB"}
     return append_personal(item, aliases=(rec.get("original_title"), rec.get("original_name")))
 
 
@@ -555,7 +641,9 @@ def ui_records(frame):
     """Public display data plus stable IDs for the component; do not send service secrets."""
     records = []
     used = set()
-    for row in frame.to_dict("records"):
+    source = frame.to_dict("records")
+    for row in source:
+        row = dict(row, recommended_by=merge_names(*(friend_names(other) for other in source if same_title(row, other))))
         base = hashlib.sha256(f"{row['collection']}|{row['movie']}|{row['year']}|{row['user']}".encode()).hexdigest()[:20]
         key = base
         suffix = 1
@@ -579,7 +667,7 @@ def ui_recommendations(items):
                        "rating": round(float(rec.get("vote_average") or 0), 1) if rec.get("vote_count") else None,
                        "poster": tmdb_image_url(rec.get("poster_path"), "w342"),
                        "backdrop": tmdb_image_url(rec.get("backdrop_path")),
-                       "overview": str(rec.get("overview") or ""), "reasons": info["reasons"][:3]})
+                       "overview": str(rec.get("overview") or ""), "reasons": info["reasons"][:3], "recommended_by": "ReelBuds · TMDB"})
     return result
 
 
@@ -617,6 +705,27 @@ def process_ui_event(event, rows, recommendations, state):
             else:
                 state["custom_message"] = "Already on your list — no duplicate was added."
             load_data.clear()
+        elif action == "add_friend":
+            row = lookup.get(event.get("id"))
+            if not row or row["collection"] != COMMUNITY_LABEL:
+                raise ValueError("Invalid community recommendation.")
+            item = dict(row, user=PERSONAL_NAME, status="Plan to Watch", timestamp=sheet_timestamp(),
+                        **{"recommended by": row.get("recommended_by", "")})
+            added = append_personal(item, allow_community=True)
+            state["custom_message"] = f"Added {row['movie']} to your list." if added else "Already on your watchlist."
+            load_data.clear()
+        elif action == "availability":
+            key = event.get("id")
+            row = lookup.get(key)
+            rec = next((x["item"] for x in recommendations if f"{x['item']['media_type']}_{x['item']['id']}" == key), None)
+            if row:
+                rec = get_tmdb_data(row["movie"], row["type"], row["year"], row["language"])
+                if rec and title_key(rec.get("normalized_title")) != title_key(row["movie"]) and title_key(rec.get("original_title") or rec.get("original_name")) != title_key(row["movie"]):
+                    rec = None
+            if not row and not rec:
+                raise ValueError("This title is no longer available. Reopen its details.")
+            result = watch_availability(rec.get("id"), rec.get("normalized_type") or rec.get("media_type")) if rec else {"error": "No reliable TMDB match. Check the title and release year."}
+            state["custom_availability"] = dict(state.get("custom_availability", {}), **{key: result})
         elif action == "status":
             row = lookup.get(event.get("id"))
             status = event.get("status")
@@ -653,11 +762,14 @@ def process_ui_event(event, rows, recommendations, state):
             item = dict(user=person, movie=movie, type=kind, status=status, year=int(year) if year else "",
                         language=str(fields.get("language") or "").strip()[:100],
                         note=str(fields.get("note") or "").strip()[:2000], timestamp=sheet_timestamp(), genre=genre)
-            if fields.get("collection") == WATCHLIST_LABEL:
-                if not append_personal(item):
+            if fields.get("collection") == COMMUNITY_LABEL or person.casefold() != PERSONAL_NAME.casefold():
+                added = record_friend_recommendation(item)
+                state["custom_message"] = f"Recommended {movie}." if added else f"Added {person}'s recommendation to {movie} — no duplicate."
+                load_data.clear()
+                return True
+            elif fields.get("collection") == WATCHLIST_LABEL:
+                if not append_personal(item, allow_community=True):
                     raise ValueError("That title is already on a list; change its status instead.")
-            elif fields.get("collection") == COMMUNITY_LABEL:
-                sheet.append_row([item[k] for k in BASE_COLUMNS], value_input_option="RAW")
             else:
                 raise ValueError("Choose a valid collection.")
             load_data.clear()
@@ -690,7 +802,7 @@ def render_custom_frontend():
             problem = "No new titles match these filters. Try another genre or refresh."
     hero, more = featured_selection(suggestions)
     payload = {"records": records, "featured": ui_recommendations(hero), "more": ui_recommendations(more),
-               "metadata": state.get("custom_metadata", {}), "genres": GENRES,
+               "metadata": state.get("custom_metadata", {}), "availability": state.get("custom_availability", {}), "genres": GENRES,
                "languages": sorted(set(LANGUAGE_NAMES.values())), "filters": filters,
                "problem": problem, "load_errors": load_errors, "api_enabled": bool(tmdb_api_key),
                "ack": state.get("custom_ack", ""), "message": state.get("custom_message", ""),
@@ -898,7 +1010,7 @@ with st.expander("Add a title manually", expanded=False):
                         else:
                             st.info("That title is already in one of your lists. Change its status instead.")
                     else:
-                        sheet.append_row([item[key] for key in BASE_COLUMNS], value_input_option="RAW")
+                        record_friend_recommendation(item)
                         flash_and_refresh(f"Added {movie.strip()} to the community log.")
                 except Exception as exc:
                     st.error(f"Couldn't add that title: {exc}")
