@@ -645,6 +645,8 @@ def hero_markup(info, position, total):
     code = rec.get("original_language") or ""
     language = LANGUAGE_NAMES.get(code, code.upper())
     metadata = [year, language, genre_for_tmdb(rec), "Series" if rec.get("media_type") == "tv" else "Film"]
+    if rec.get("vote_count"):
+        metadata.append(f"TMDB ★ {float(rec.get('vote_average') or 0):.1f}/10")
     meta = "".join(f'<span>{html.escape(value)}</span>' for value in metadata if value)
     overview = str(rec.get("overview") or "")
     if len(overview) > 350:
@@ -944,11 +946,12 @@ def process_ui_event(event, rows, recommendations, state):
                 row = lookup.get(key)
                 rec = rec_lookup.get(key)
                 previous = metadata.get(key, {})
-                if (not row and not rec) or (key in metadata and (not omdb_api_key or previous.get("ratings_checked"))):
+                if (not row and not rec) or (key in metadata and "rating" in previous and (not omdb_api_key or previous.get("ratings_checked"))):
                     continue
                 match = get_tmdb_data(row["movie"], row["type"], row["year"], row["language"]) if row else rec
                 details = {"poster": tmdb_image_url(match.get("poster_path"), "w342") if match else "",
-                           "overview": str(match.get("overview") or "") if match else ""}
+                           "overview": str(match.get("overview") or "") if match else "",
+                           "rating": round(float(match.get("vote_average") or 0), 1) if match and match.get("vote_count") else None}
                 if omdb_api_key:
                     # Do not attach ratings from loosely matched remakes or similarly named titles.
                     exact = bool(match and (not row or (title_key(match.get("normalized_title")) == title_key(row["movie"])
@@ -1165,6 +1168,8 @@ else:
                             st.image(poster, width=180)
                         st.markdown(f"**{title}**")
                         st.caption(" · ".join(x for x in [year, language, genre_for_tmdb(rec)] if x))
+                        if rec.get("vote_count"):
+                            st.caption(f"TMDB ★ {float(rec.get('vote_average') or 0):.1f}/10")
                         st.caption("Because you watched " + ", ".join(info["reasons"][:2]))
                         overview = rec.get("overview") or ""
                         if overview:
@@ -1312,6 +1317,8 @@ else:
                     st.image(poster_url, width=160)
                 st.markdown(f"**{row['movie']}**")
                 st.caption(" · ".join(x for x in [row["year"], row["language"], row["genre"]] if x))
+                if tmdb_data and tmdb_data.get("vote_count"):
+                    st.caption(f"TMDB ★ {float(tmdb_data.get('vote_average') or 0):.1f}/10")
                 st.markdown(f"**{row['status'] or 'Not set'}** · {row['type']}")
                 if row["note"]:
                     st.write(row["note"])
