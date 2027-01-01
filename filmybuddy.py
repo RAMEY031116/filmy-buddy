@@ -28,6 +28,7 @@ if custom_component is None:
 
 # --- TMDb API key ---
 tmdb_api_key = st.secrets.get("tmdb_api_key")
+omdb_api_key = st.secrets.get("omdb_api_key")  # Optional non-commercial rating provider, never sent to browser.
 if not tmdb_api_key and custom_component is None:
     st.warning("TMDb API key not found. TMDb features will not work.")
 
@@ -644,8 +645,6 @@ def hero_markup(info, position, total):
     code = rec.get("original_language") or ""
     language = LANGUAGE_NAMES.get(code, code.upper())
     metadata = [year, language, genre_for_tmdb(rec), "Series" if rec.get("media_type") == "tv" else "Film"]
-    if rec.get("vote_count"):
-        metadata.append(f"★ {float(rec.get('vote_average') or 0):.1f}/10")
     meta = "".join(f'<span>{html.escape(value)}</span>' for value in metadata if value)
     overview = str(rec.get("overview") or "")
     if len(overview) > 350:
@@ -750,6 +749,45 @@ SHUFFLE_MOODS = {
 def has_friend_recommendation(row):
     return any(name.strip().casefold() not in ("", PERSONAL_NAME.casefold(), "reelbuds · tmdb")
                for name in row.get("recommended_by", "").split(","))
+
+
+@st.cache_data(ttl=21600)
+def external_ratings(tmdb_id, kind):
+    """Use TMDB's exact external identifier, then the configured OMDb API.
+    No scraped values or fabricated ratings. OMDb is a separate non-commercial provider.
+    """
+    empty = {"imdb_rating": None, "rt_rating": None, "imdb_id": "", "rt_url": ""}
+    if not omdb_api_key or not tmdb_api_key or kind not in ("movie", "tv") or not tmdb_id:
+        return empty
+    try:
+        response = requests.get(f"https://api.themoviedb.org/3/{kind}/{tmdb_id}/external_ids",
+                                params={"api_key": tmdb_api_key}, timeout=5)
+        response.raise_for_status()
+        imdb_id = str(response.json().get("imdb_id") or "")
+        if not re.fullmatch(r"tt[0-9]{7,12}", imdb_id):
+            return empty
+        empty["imdb_id"] = imdb_id
+        response = requests.get("https://www.omdbapi.com/",
+                                params={"apikey": omdb_api_key, "i": imdb_id, "r": "json"}, timeout=5)
+        response.raise_for_status()
+        data = response.json()
+        if data.get("Response") != "True" or data.get("imdbID") != imdb_id:
+            return empty
+        value = data.get("imdbRating")
+        if value and re.fullmatch(r"\d+(?:\.\d+)?", str(value)) and 0 < float(value) <= 10:
+            empty["imdb_rating"] = round(float(value), 1)
+        for item in data.get("Ratings") or []:
+            if item.get("Source") == "Rotten Tomatoes":
+                value = str(item.get("Value") or "")
+                if re.fullmatch(r"\d{1,3}%", value) and 0 <= int(value[:-1]) <= 100:
+                    empty["rt_rating"] = int(value[:-1])
+                break
+        url = str(data.get("tomatoURL") or "")
+        if re.fullmatch(r"https://www\.rottentomatoes\.com/(?:m|tv)/[a-zA-Z0-9_/-]+", url):
+            empty["rt_url"] = url
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        pass
+    return empty
 
 
 @st.cache_data(ttl=86400)
@@ -901,14 +939,24 @@ def process_ui_event(event, rows, recommendations, state):
             metadata = dict(state.get("custom_metadata", {}))
             if len(metadata) > 900:
                 metadata = {}
+            rec_lookup = {f"{x['item']['media_type']}_{x['item']['id']}": x["item"] for x in recommendations}
             for key in ids:
                 row = lookup.get(key)
-                if row is None or key in metadata:
+                rec = rec_lookup.get(key)
+                previous = metadata.get(key, {})
+                if (not row and not rec) or (key in metadata and (not omdb_api_key or previous.get("ratings_checked"))):
                     continue
-                match = get_tmdb_data(row["movie"], row["type"], row["year"], row["language"])
-                metadata[key] = {"poster": tmdb_image_url(match.get("poster_path"), "w342") if match else "",
-                                 "rating": round(float(match.get("vote_average") or 0), 1) if match and match.get("vote_count") else None,
-                                 "overview": str(match.get("overview") or "") if match else ""}
+                match = get_tmdb_data(row["movie"], row["type"], row["year"], row["language"]) if row else rec
+                details = {"poster": tmdb_image_url(match.get("poster_path"), "w342") if match else "",
+                           "overview": str(match.get("overview") or "") if match else ""}
+                if omdb_api_key:
+                    # Do not attach ratings from loosely matched remakes or similarly named titles.
+                    exact = bool(match and (not row or (title_key(match.get("normalized_title")) == title_key(row["movie"])
+                                 or title_key(match.get("original_title") or match.get("original_name")) == title_key(row["movie"]))))
+                    if exact:
+                        details.update(external_ratings(match.get("id"), match.get("normalized_type") or match.get("media_type")))
+                    details["ratings_checked"] = True
+                metadata[key] = dict(previous, **details)
             state["custom_metadata"] = metadata
         elif action == "manual_add":
             fields = event.get("fields")
@@ -965,7 +1013,7 @@ def render_custom_frontend():
     payload = {"records": records, "featured": ui_recommendations(hero), "more": ui_recommendations(more),
                "metadata": state.get("custom_metadata", {}), "availability": state.get("custom_availability", {}), "shuffle": state.get("custom_shuffle", {}), "genres": GENRES,
                "languages": sorted(set(LANGUAGE_NAMES.values())), "filters": filters,
-               "problem": problem, "load_errors": load_errors, "api_enabled": bool(tmdb_api_key),
+               "problem": problem, "load_errors": load_errors, "api_enabled": bool(tmdb_api_key), "ratings_enabled": bool(omdb_api_key),
                "ack": state.get("custom_ack", ""), "message": state.get("custom_message", ""),
                "error": state.get("custom_error", False), "refresh": state.get("rec_refresh", 0)}
     # The iframe is the entire application, not another stack of Streamlit controls.
@@ -1117,8 +1165,6 @@ else:
                             st.image(poster, width=180)
                         st.markdown(f"**{title}**")
                         st.caption(" · ".join(x for x in [year, language, genre_for_tmdb(rec)] if x))
-                        if rec.get("vote_count"):
-                            st.caption(f"★ {float(rec.get('vote_average') or 0):.1f}/10 · TMDb")
                         st.caption("Because you watched " + ", ".join(info["reasons"][:2]))
                         overview = rec.get("overview") or ""
                         if overview:
@@ -1266,8 +1312,6 @@ else:
                     st.image(poster_url, width=160)
                 st.markdown(f"**{row['movie']}**")
                 st.caption(" · ".join(x for x in [row["year"], row["language"], row["genre"]] if x))
-                if tmdb_data and tmdb_data.get("vote_count"):
-                    st.caption(f"★ {float(tmdb_data.get('vote_average') or 0):.1f}/10 · TMDb")
                 st.markdown(f"**{row['status'] or 'Not set'}** · {row['type']}")
                 if row["note"]:
                     st.write(row["note"])
