@@ -9,6 +9,7 @@ import re
 import hashlib
 import html
 import math
+import random
 import unicodedata
 
 # --- Configuration ---
@@ -41,7 +42,7 @@ STREAM_COLUMNS = {
     "uk_free": "UK free / ads",
     "uk_rental": "UK rent or buy",
 }
-DISPLAY_COLUMNS = BASE_COLUMNS + list(STREAM_COLUMNS) + ["availability_source", "genre", "recommended_by", "collection"]
+DISPLAY_COLUMNS = BASE_COLUMNS + list(STREAM_COLUMNS) + ["availability_source", "genre", "recommended_by", "reaction", "queue_order", "collection"]
 GENRES = ["Action", "Adventure & Survival", "Animation", "Arthouse & Experimental",
           "Comedy & Satire", "Crime & Thriller", "Documentary", "Drama", "Fantasy & Folklore",
           "Historical & War", "Horror", "Mystery & Detective", "Romance", "Sci-Fi", "Western"]
@@ -92,6 +93,12 @@ def normalize_records(records, collection):
         )
         item["genre"] = next((value for key, value in row.items() if key.casefold() == "genre"), "")
         item["recommended_by"] = next((value for key, value in row.items() if key.casefold() == "recommended by"), "")
+        item["reaction"] = next((value for key, value in row.items() if key.casefold() == "reaction"), "")
+        order = next((value for key, value in row.items() if key.casefold() == "queue order"), "")
+        try:
+            item["queue_order"] = int(order) if order else None
+        except (ValueError, TypeError):
+            item["queue_order"] = None
         item["collection"] = collection
         normalized.append(item)
     return pd.DataFrame(normalized, columns=DISPLAY_COLUMNS)
@@ -241,6 +248,15 @@ def personal_completed(frame):
 def choose_seeds(watched, nonce, limit=6):
     """Retain the latest completed film and rotate through varied watched languages."""
     records = watched.to_dict("records")
+    # A watched title is not necessarily a liked title. Explicit positive taste wins.
+    positives = [r for r in records if r.get("reaction") in ("Loved it", "Liked it") or
+                 (r.get("reaction") != "Didn't enjoy" and PERSONAL_NAME.casefold() in
+                  {n.strip().casefold() for n in r.get("recommended_by", "").split(",")})]
+    if positives:
+        records = positives
+    else:
+        records = [r for r in records if r.get("reaction") != "Didn't enjoy"
+                   and "preference not rated" not in r.get("note", "").casefold()]
     if len(records) <= limit:
         return records
     first, others = records[0], records[1:]
@@ -429,7 +445,7 @@ def record_friend_recommendation(item):
             i, row = matches[0]
             original = row.get("user", "") if tab == COMMUNITY_TAB else ""
             names = merge_names(row.get("recommended by"), original, item["user"])
-            ws.update_cell(i, headers.index("recommended by") + 1, names)
+            ws.batch_update([{"range": gspread.utils.rowcol_to_a1(i, headers.index("recommended by") + 1), "values": [[names]]}], value_input_option="RAW")
             return False
     ws = spreadsheet.worksheet(COMMUNITY_TAB)
     fields = dict(item, **{"recommended by": item["user"]})
@@ -503,6 +519,54 @@ def save_suggestion(info):
     return append_personal(item, aliases=(rec.get("original_title"), rec.get("original_name")))
 
 
+REACTIONS = ["", "Loved it", "Liked it", "Didn't enjoy"]
+
+
+def update_personal_preference(row, action, value):
+    """Store taste, endorsements, and queue order separately from watch status."""
+    ws = spreadsheet.worksheet(WATCHLIST_TAB)
+    values = ws.get_all_values()
+    headers = [h.strip().casefold() for h in values[0]]
+    matches = [(i, dict(zip(headers, cells))) for i, cells in enumerate(values[1:], 2)
+               if same_title(dict(zip(headers, cells)), row)]
+    if len(matches) != 1:
+        raise ValueError("Could not locate exactly one title. Refresh and try again.")
+    i, current = matches[0]
+    if action == "reaction":
+        if value not in REACTIONS or current.get("status") != "Completed":
+            raise ValueError("Choose a reaction for a completed title.")
+        col, result = "reaction", value
+    elif action == "endorse":
+        if current.get("status") != "Completed" or not isinstance(value, bool):
+            raise ValueError("Only completed titles can be recommended.")
+        names = [n.strip() for n in current.get("recommended by", "").split(",") if n.strip()]
+        names = [n for n in names if n.casefold() != PERSONAL_NAME.casefold()]
+        if value:
+            names.append(PERSONAL_NAME)
+        col, result = "recommended by", ", ".join(names)
+    elif action == "queue_order":
+        if current.get("status") not in ("To Watch", "Plan to Watch") or value not in ("top", "later"):
+            raise ValueError("Only unwatched titles can be reordered.")
+        col, result = "queue order", ""
+        if value == "top":
+            orders = []
+            for cells in values[1:]:
+                item = dict(zip(headers, cells))
+                if item.get("status") not in ("To Watch", "Plan to Watch"):
+                    continue
+                try:
+                    orders.append(int(item.get(col, "")))
+                except (ValueError, TypeError):
+                    pass
+            result = min([0] + orders) - 1
+    else:
+        raise ValueError("Unknown preference.")
+    if col not in headers:
+        raise RuntimeError("The watchlist preference column is missing.")
+    target = gspread.utils.rowcol_to_a1(i, headers.index(col) + 1)
+    ws.batch_update([{"range": target, "values": [[result]]}], value_input_option="RAW")
+
+
 def change_personal_status(movie, year, new_status):
     """Look up the live row by title/year, so Sheets sorts never target the wrong film."""
     if new_status not in STATUSES:
@@ -525,9 +589,11 @@ def change_personal_status(movie, year, new_status):
     date_col = gspread.utils.rowcol_to_a1(number, columns["timestamp"] + 1)
     if cell(row, "status").casefold() == stored_status(new_status).casefold():
         return
-    ws.batch_update([{"range": status_col, "values": [[stored_status(new_status)]]},
-                     {"range": date_col, "values": [[sheet_timestamp()]]}],
-                    value_input_option="RAW")
+    updates = [{"range": status_col, "values": [[stored_status(new_status)]]},
+               {"range": date_col, "values": [[sheet_timestamp()]]}]
+    if new_status != "Plan to Watch" and "queue order" in columns:
+        updates.append({"range": gspread.utils.rowcol_to_a1(number, columns["queue order"] + 1), "values": [[""]]})
+    ws.batch_update(updates, value_input_option="RAW")
 
 
 def flash_and_refresh(message):
@@ -643,7 +709,7 @@ def ui_records(frame):
     used = set()
     source = frame.to_dict("records")
     for row in source:
-        row = dict(row, recommended_by=merge_names(*(friend_names(other) for other in source if same_title(row, other))))
+        row = dict(row, queue_order=int(row["queue_order"]) if pd.notna(row["queue_order"]) else None, recommended_by=merge_names(*(friend_names(other) for other in source if same_title(row, other))))
         base = hashlib.sha256(f"{row['collection']}|{row['movie']}|{row['year']}|{row['user']}".encode()).hexdigest()[:20]
         key = base
         suffix = 1
@@ -669,6 +735,85 @@ def ui_recommendations(items):
                        "backdrop": tmdb_image_url(rec.get("backdrop_path")),
                        "overview": str(rec.get("overview") or ""), "reasons": info["reasons"][:3], "recommended_by": "ReelBuds · TMDB"})
     return result
+
+
+SHUFFLE_MOODS = {
+    "Anything": set(),
+    "Dark & intense": {"Crime & Thriller", "Horror", "Mystery & Detective", "Action"},
+    "Feel-good": {"Comedy & Satire", "Romance", "Animation"},
+    "Mind-bending": {"Sci-Fi", "Mystery & Detective", "Arthouse & Experimental", "Fantasy & Folklore"},
+    "Emotional": {"Drama", "Romance"},
+    "Adventure": {"Adventure & Survival", "Action", "Fantasy & Folklore", "Historical & War"},
+}
+
+
+def has_friend_recommendation(row):
+    return any(name.strip().casefold() not in ("", PERSONAL_NAME.casefold(), "reelbuds · tmdb")
+               for name in row.get("recommended_by", "").split(","))
+
+
+@st.cache_data(ttl=86400)
+def title_runtime(tmdb_id, kind):
+    if not tmdb_api_key or not tmdb_id or kind not in ("movie", "tv"):
+        return None
+    try:
+        response = requests.get(f"https://api.themoviedb.org/3/{kind}/{tmdb_id}",
+                                params={"api_key": tmdb_api_key}, timeout=5)
+        response.raise_for_status()
+        data = response.json()
+        if kind == "movie":
+            return data.get("runtime") or None
+        runtimes = data.get("episode_run_time") or []
+        return max(runtimes) if runtimes else None
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def shuffle_pick(rows, recommendations, mood, source, minutes, last_ids, nonce):
+    if mood not in SHUFFLE_MOODS or source not in ("My watchlist", "Friends", "New discoveries", "Everything") or minutes not in (0, 90, 120):
+        raise ValueError("Choose valid shuffle filters.")
+    genres = SHUFFLE_MOODS[mood]
+    personal = [r for r in rows if r["collection"] == WATCHLIST_LABEL]
+    candidates = []
+    for row in personal:
+        if row["status"] != "Plan to Watch":
+            continue
+        if source in ("My watchlist", "Everything") or (source == "Friends" and has_friend_recommendation(row)):
+            candidates.append((row, None))
+    if source in ("Friends", "Everything"):
+        for row in rows:
+            if row["collection"] == COMMUNITY_LABEL and has_friend_recommendation(row) and not any(same_title(row, p) for p in personal) and not any(same_title(row, r) for r, rec in candidates if r):
+                candidates.append((row, None))
+    if source in ("New discoveries", "Everything"):
+        candidates.extend((None, info["item"]) for info in recommendations)
+    options = []
+    for row, rec in candidates:
+        genre = row["genre"] if row else genre_for_tmdb(rec)
+        if genres and genre not in genres:
+            continue
+        key = row["id"] if row else f"{rec['media_type']}_{rec['id']}"
+        options.append((key, row, rec))
+    fresh = [item for item in options if item[0] not in last_ids]
+    options = fresh or options
+    random.Random(nonce).shuffle(options)
+    if not options:
+        return {"error": "No unwatched titles match these filters. Try another mood or source."}
+    # Limit live lookups to preserve responsiveness. Unknown durations never pass a time filter.
+    for key, row, rec in options[:6] if minutes else options[:1]:
+        runtime = None
+        if minutes:
+            if row:
+                match = get_tmdb_data(row["movie"], row["type"], row["year"], row["language"])
+                if not match or title_key(match.get("normalized_title")) != title_key(row["movie"]):
+                    continue
+                runtime = title_runtime(match["id"], match["normalized_type"])
+            else:
+                runtime = title_runtime(rec["id"], rec["media_type"])
+            if not runtime or runtime > minutes:
+                continue
+        return {"id": key, "kind": "record" if row else "recommendation", "runtime": runtime,
+                "mood": mood, "source": source}
+    return {"error": "No verified runtime matched in this sample. Shuffle again or try Any length."}
 
 
 def process_ui_event(event, rows, recommendations, state):
@@ -714,6 +859,12 @@ def process_ui_event(event, rows, recommendations, state):
             added = append_personal(item, allow_community=True)
             state["custom_message"] = f"Added {row['movie']} to your list." if added else "Already on your watchlist."
             load_data.clear()
+        elif action == "shuffle":
+            result = shuffle_pick(rows, recommendations, event.get("mood"), event.get("source"),
+                                  event.get("minutes"), state.get("shuffle_recent", []), nonce)
+            state["custom_shuffle"] = result
+            if result.get("id"):
+                state["shuffle_recent"] = (state.get("shuffle_recent", []) + [result["id"]])[-5:]
         elif action == "availability":
             key = event.get("id")
             row = lookup.get(key)
@@ -726,6 +877,15 @@ def process_ui_event(event, rows, recommendations, state):
                 raise ValueError("This title is no longer available. Reopen its details.")
             result = watch_availability(rec.get("id"), rec.get("normalized_type") or rec.get("media_type")) if rec else {"error": "No reliable TMDB match. Check the title and release year."}
             state["custom_availability"] = dict(state.get("custom_availability", {}), **{key: result})
+        elif action in ("reaction", "endorse", "queue_order"):
+            row = lookup.get(event.get("id"))
+            if not row or row["collection"] != WATCHLIST_LABEL:
+                raise ValueError("Choose a title in your personal watchlist.")
+            update_personal_preference(row, action, event.get("value"))
+            load_data.clear()
+            state["custom_message"] = (f"Updated your taste for {row['movie']}." if action == "reaction" else
+                                       f"Recommendation updated for {row['movie']}." if action == "endorse" else
+                                       f"Watch order updated for {row['movie']}.")
         elif action == "status":
             row = lookup.get(event.get("id"))
             status = event.get("status")
@@ -747,7 +907,8 @@ def process_ui_event(event, rows, recommendations, state):
                     continue
                 match = get_tmdb_data(row["movie"], row["type"], row["year"], row["language"])
                 metadata[key] = {"poster": tmdb_image_url(match.get("poster_path"), "w342") if match else "",
-                                 "rating": round(float(match.get("vote_average") or 0), 1) if match and match.get("vote_count") else None}
+                                 "rating": round(float(match.get("vote_average") or 0), 1) if match and match.get("vote_count") else None,
+                                 "overview": str(match.get("overview") or "") if match else ""}
             state["custom_metadata"] = metadata
         elif action == "manual_add":
             fields = event.get("fields")
@@ -792,8 +953,8 @@ def render_custom_frontend():
         problem = "Could not load both lists. Recommendations are paused to prevent duplicates."
     elif not tmdb_api_key:
         problem = "Connect the existing TMDb API key to enable new recommendations."
-    elif personal_completed(df).empty:
-        problem = "Mark a title completed to receive recommendations."
+    elif not choose_seeds(personal_completed(df), 0):
+        problem = "Mark a completed title as Loved it or Liked it to get personal recommendations."
     else:
         suggestions, _ = rank_recommendations(df, state.get("rec_refresh", 0), count=10,
                                               genre_filter=filters["genre"], language_filter=filters["language"],
@@ -802,7 +963,7 @@ def render_custom_frontend():
             problem = "No new titles match these filters. Try another genre or refresh."
     hero, more = featured_selection(suggestions)
     payload = {"records": records, "featured": ui_recommendations(hero), "more": ui_recommendations(more),
-               "metadata": state.get("custom_metadata", {}), "availability": state.get("custom_availability", {}), "genres": GENRES,
+               "metadata": state.get("custom_metadata", {}), "availability": state.get("custom_availability", {}), "shuffle": state.get("custom_shuffle", {}), "genres": GENRES,
                "languages": sorted(set(LANGUAGE_NAMES.values())), "filters": filters,
                "problem": problem, "load_errors": load_errors, "api_enabled": bool(tmdb_api_key),
                "ack": state.get("custom_ack", ""), "message": state.get("custom_message", ""),
